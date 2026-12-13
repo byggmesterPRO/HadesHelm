@@ -9,7 +9,7 @@ use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
 use super::{
-    SKIPPED, Tag, attribute, comment_end, decode_entities, entity, main_text, or_end, raw_text_end,
+    SKIPPED, Tag, attribute, comment_end, decode_entities, entity, or_end, page_text, raw_text_end,
     skip_element, tag_at,
 };
 
@@ -39,14 +39,15 @@ pub struct Field {
     pub required: bool,
     pub id: String,
     pub autocomplete: String,
-    /// The text of its `label`, else its `aria-label`, else its `placeholder`.
+    /// Labels in page order, else the `aria-label` or `placeholder`.
     pub label: String,
 }
 
-/// The `name` of each named field [`fields`] finds, each once, in page order.
+/// Named fields for the weekly check, each once, using the literal `type` attribute.
 pub fn field_names(html: &str) -> Vec<String> {
     let mut names = HashSet::new();
-    fields(html)
+    scan_fields(html, true, |_, _| {}, |_| {})
+        .0
         .into_iter()
         .map(|field| field.name)
         .filter(|name| !name.is_empty() && names.insert(name.clone()))
@@ -70,12 +71,21 @@ pub fn fields(html: &str) -> Vec<Field> {
 /// tag, `label`, `fieldset` or element it skips or reads as a value left open at the end of
 /// the page.
 pub fn read_fields(html: &str) -> (Vec<Field>, bool) {
+    scan_fields(html, false, |_, _| {}, |_| {})
+}
+
+/// Visit each fillable start tag and each associated label before joining the text.
+pub(crate) fn scan_fields(
+    html: &str,
+    weekly: bool,
+    on_label: impl FnMut(usize, &str),
+    mut on_control: impl FnMut(Range<usize>),
+) -> (Vec<Field>, bool) {
     let lower = html.to_ascii_lowercase();
     let mut fields: Vec<Field> = Vec::new();
     let mut labels = Labels::default();
     let mut fieldsets = Fieldsets::default();
-    let mut unsure = false;
-    let mut i = 0;
+    let (mut unsure, mut i) = (false, 0);
     while let Some(j) = lower[i..].find('<').map(|j| i + j) {
         if lower[j..].starts_with("<!--") {
             i = comment_end(&lower, j, &mut unsure);
@@ -100,21 +110,20 @@ pub fn read_fields(html: &str) -> (Vec<Field>, bool) {
             // skips to the end of the document, so later fields read as missing: a false
             // alarm that fails the run, never a field counted as served, and a doubt for
             // check-form. Track implied end tags if a listed form ever trips it.
-            i = or_end(skip_element(&lower, &tag), &lower, &mut unsure);
+            i = or_end(skip_element(&lower, &tag, !weekly), &lower, &mut unsure);
             if hidden {
                 labels.cut(j..i);
             }
             continue;
         }
         i = tag.end;
-        if element == "fieldset" {
+        match element {
             // shortcut: a control in a disabled fieldset's first legend counts as disabled,
             // though browsers let users fill it in; the check would then report it missing,
             // loudly. Track the first legend if a listed form ever puts a field there.
-            unsure |= fieldsets.tag(&tag, source);
-        }
-        if element == "label" {
-            unsure |= labels.tag(html, &tag, j, fields.len());
+            "fieldset" => unsure |= fieldsets.tag(&tag, source),
+            "label" => unsure |= labels.tag(html, &tag, j, fields.len()),
+            _ => {}
         }
         if element == "textarea" && !tag.closing {
             // Its contents are text, even where they look like tags, up to its first end tag.
@@ -125,11 +134,13 @@ pub fn read_fields(html: &str) -> (Vec<Field>, bool) {
         }
         if !tag.closing && ["input", "textarea", "select"].contains(&element) {
             unsure |= !references_ok(source);
-            fields.extend(control(source, element, !hidden && fieldsets.disabled == 0));
+            let shown = !hidden && fieldsets.disabled == 0;
+            let field = control(source, element, shown, weekly);
+            fields.extend(field.inspect(|_| on_control(j..tag.end)));
         }
     }
     unsure |= labels.value.is_some() || labels.open.is_some() || !fieldsets.open.is_empty();
-    labels.name(&mut fields);
+    labels.name(&mut fields, on_label);
     (fields, unsure)
 }
 
@@ -161,7 +172,7 @@ impl Fieldsets {
 }
 
 /// Whether the page has an `input` of type `file` anywhere outside comments and `script`,
-/// `style` and `textarea` contents, shown or hidden, named or not, disabled or not: one in
+/// `style`, `iframe` and `textarea` contents, shown or hidden, named or not, disabled or not: one in
 /// a `template` or `noscript` counts, as a script may draw the form from it. Also whether,
 /// finding none, it met markup it does not fully handle, as [`read_fields`] says.
 pub fn has_file_input(html: &str) -> (bool, bool) {
@@ -178,7 +189,7 @@ pub fn has_file_input(html: &str) -> (bool, bool) {
             continue;
         };
         unsure |= misread(&lower, j, &tag);
-        let raw = ["textarea", "script", "style"].contains(&tag.name.as_str());
+        let raw = ["textarea", "script", "style", "iframe"].contains(&tag.name.as_str());
         i = match tag.name.as_str() {
             _ if tag.closing => {
                 unsure |= raw;
@@ -246,7 +257,8 @@ impl Labels {
     /// reference that is not decoded.
     fn tag(&mut self, html: &str, tag: &Tag, at: usize, fields: usize) -> bool {
         if !tag.closing {
-            self.open = Some((attribute(&html[at..tag.end], "for"), tag.end, fields));
+            let target = attribute(&html[at..tag.end], "for").map(|id| field_id(&id));
+            self.open = Some((target, tag.end, fields));
             return false;
         }
         let Some((target, start, first)) = self.open.take() else {
@@ -266,7 +278,8 @@ impl Labels {
             from = cut.end.min(at).max(from);
         }
         text.push_str(&html[from..at]);
-        self.closed.push((target, main_text(&text), first..fields));
+        self.closed
+            .push((target, page_text(&text, true), first..fields));
         !references_ok(&text)
     }
 
@@ -274,47 +287,76 @@ impl Labels {
     /// first, as HTML does. A `for` names the first field with that `id`; an empty one names
     /// none. Labels are disjoint slices of the page and each moves to at most one field, so
     /// all label text together is no longer than the page, however many fields a label holds.
-    fn name(self, fields: &mut [Field]) {
+    fn name(self, fields: &mut [Field], mut on_label: impl FnMut(usize, &str)) {
         let mut ids: HashMap<String, usize> = HashMap::new();
         for (n, field) in fields.iter().enumerate().filter(|(_, f)| !f.id.is_empty()) {
             ids.entry(field.id.clone()).or_insert(n);
         }
+        let mut named = HashSet::new();
         for (target, text, inside) in self.closed.into_iter().filter(|(_, t, _)| !t.is_empty()) {
             let labelled = match target {
                 Some(id) => ids.get(&id).copied(),
                 None => (!inside.is_empty()).then_some(inside.start),
             };
             if let Some(n) = labelled {
-                fields[n].label = text;
+                on_label(n, &text);
+                // The first label replaces the fallback. Later labels add to it in page order.
+                let label = &mut fields[n].label;
+                if named.insert(n) {
+                    *label = text;
+                } else {
+                    label.push_str(" | ");
+                    label.push_str(&text);
+                }
             }
         }
     }
 }
 
+/// Resolve the same references on both sides of a label's `for` and a field's `id`.
+fn field_id(raw: &str) -> String {
+    decode_entities(&raw.replace("&colon;", "&#58;"))
+}
+
 /// The field a start tag `source` of `element` serves, or `None` if a user cannot fill it
-/// in. `shown` is false inside a hidden element or disabled fieldset.
-fn control(source: &str, element: &str, shown: bool) -> Option<Field> {
-    let text = |key: &str| attribute(source, key).map_or_else(String::new, |v| decode_entities(&v));
+/// in. `shown` excludes hidden controls and disabled fieldsets.
+fn control(source: &str, element: &str, shown: bool, weekly: bool) -> Option<Field> {
+    if !shown || attribute(source, "disabled").is_some() {
+        return None;
+    }
+    let text = |key: &str| {
+        attribute(source, key).map_or_else(String::new, |v| {
+            if !weekly && matches!(key, "aria-label" | "placeholder") {
+                decode_entities(&v.replace("&shy;", "&#173;"))
+            } else {
+                decode_entities(&v)
+            }
+        })
+    };
+    let kind = if element == "input" {
+        text("type").to_ascii_lowercase()
+    } else {
+        String::new()
+    };
     // The weekly form check reads `type` as written, on every control, as it always has.
-    let written = attribute(source, "type").map_or_else(String::new, |t| t.to_ascii_lowercase());
+    let written;
+    let filter = if weekly {
+        written = attribute(source, "type")
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        written.as_str()
+    } else {
+        kind.as_str()
+    };
     let readonly = attribute(source, "readonly").is_some()
-        && (element == "textarea"
-            || element == "input" && !NOT_READONLY.contains(&written.as_str()));
-    let fillable = shown
-        && attribute(source, "disabled").is_none()
-        && !readonly
-        && !NOT_FILLED.contains(&written.as_str());
-    fillable.then(|| Field {
+        && (element == "textarea" || element == "input" && !NOT_READONLY.contains(&filter));
+    (!readonly && !NOT_FILLED.contains(&filter)).then(|| Field {
         name: text("name"),
         element: element.to_owned(),
-        kind: if element == "input" {
-            text("type").to_ascii_lowercase()
-        } else {
-            String::new()
-        },
+        kind,
         required: attribute(source, "required").is_some()
             || text("aria-required").eq_ignore_ascii_case("true"),
-        id: text("id"),
+        id: attribute(source, "id").map_or_else(String::new, |id| field_id(&id)),
         autocomplete: text("autocomplete").to_ascii_lowercase(),
         label: [text("aria-label"), text("placeholder")]
             .into_iter()

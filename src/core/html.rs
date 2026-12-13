@@ -8,6 +8,7 @@
 
 mod fields;
 
+pub(crate) use fields::scan_fields;
 pub use fields::{
     Field, crude_runs, decode_any, field_names, fields, frames, has_file_input, read_fields,
 };
@@ -134,6 +135,10 @@ impl Region {
 /// whole document, ignoring comments and skipped elements; tags removed; entities
 /// decoded; whitespace collapsed to single spaces.
 pub fn main_text(html: &str) -> String {
+    page_text(html, false)
+}
+
+fn page_text(html: &str, label: bool) -> String {
     // ASCII lowercasing keeps every byte offset, so indexes into `lower` fit `html`.
     let lower = html.to_ascii_lowercase();
     let (mut main, mut body, mut all) = (Region::new("main"), Region::new("body"), String::new());
@@ -151,7 +156,7 @@ pub fn main_text(html: &str) -> String {
                 body.tag(&tag);
                 tag.end
             } else {
-                skip_element(&lower, &tag).unwrap_or(lower.len())
+                skip_element(&lower, &tag, label).unwrap_or(lower.len())
             };
             " "
         } else {
@@ -173,6 +178,13 @@ pub fn main_text(html: &str) -> String {
     } else {
         all
     };
+    // In label text, legacy soft hyphens do not need a semicolon. Keep attribute
+    // values and the register's evidence hash normalisation rules unchanged.
+    let text = if label {
+        text.replace("&shy;", "&#173;").replace("&shy", "&#173;")
+    } else {
+        text
+    };
     decode_entities(&text)
         .split_whitespace()
         .collect::<Vec<_>>()
@@ -180,8 +192,12 @@ pub fn main_text(html: &str) -> String {
 }
 
 /// The value of attribute `wanted` (lowercase) in `tag`, the source of one start tag.
-#[allow(clippy::too_many_lines)] // one scan over the tag, moved unchanged from xtask
 fn attribute(tag: &str, wanted: &str) -> Option<String> {
+    attribute_range(tag, wanted).map(|r| tag[r].to_owned())
+}
+
+#[allow(clippy::too_many_lines)] // one scan over the tag, moved unchanged from xtask
+pub(crate) fn attribute_range(tag: &str, wanted: &str) -> Option<std::ops::Range<usize>> {
     let bytes = tag.as_bytes();
     // Past `<` and the element name.
     let mut i = 1 + bytes[1..]
@@ -231,12 +247,12 @@ fn attribute(tag: &str, wanted: &str) -> Option<String> {
                 }
             };
             i = (to + 1).min(bytes.len());
-            &tag[from..to]
+            from..to
         } else {
-            ""
+            i..i
         };
         if key == wanted {
-            return Some(value.to_owned());
+            return Some(value);
         }
     }
 }
@@ -244,7 +260,7 @@ fn attribute(tag: &str, wanted: &str) -> Option<String> {
 /// The index just past the end of the skipped element that `start` opens, or `None` if the
 /// document ends first. Raw-text elements end at their first end tag; `template` and `svg`
 /// nest, skipping comments and CDATA sections, and `<svg/>` closes itself.
-fn skip_element(lower: &str, start: &Tag) -> Option<usize> {
+fn skip_element(lower: &str, start: &Tag, saved_form: bool) -> Option<usize> {
     let name = start.name.as_str();
     if RAW_TEXT.contains(&name) {
         return raw_text_end(lower, start.end, name);
@@ -279,7 +295,9 @@ fn skip_element(lower: &str, start: &Tag) -> Option<usize> {
                 j
             });
         }
-        if !tag.closing && RAW_TEXT.contains(&tag.name.as_str()) {
+        if !tag.closing
+            && (RAW_TEXT.contains(&tag.name.as_str()) || saved_form && tag.name == "textarea")
+        {
             i = raw_text_end(lower, i, &tag.name)?;
         } else if tag.name == name {
             if tag.closing {

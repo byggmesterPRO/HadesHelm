@@ -38,6 +38,10 @@ fn names_identity_documents_by_their_many_words() {
         "Driver licence",
         "Passport number",
         "Medicare card",
+        "medicarecard",
+        "passportnumber",
+        "licenceno",
+        "passportid",
         "Proof of identity",
         "Tax file number",
         "Photo ID",
@@ -223,6 +227,11 @@ fn a_document_name_inside_other_words_is_not_one() {
         "Kimmi Cardinal",
         "Proof of agent authority",
         "Utility billing account",
+        "I agree to the licence terms",
+        "I accept the licence’s terms",
+        "Accept the license agreement",
+        "passportnumbering",
+        "compassport",
     ] {
         let page = read(&format!("<input name=x aria-label=\"{words}\">"));
         assert_ne!(
@@ -234,6 +243,97 @@ fn a_document_name_inside_other_words_is_not_one() {
     }
     let page = read("<input name=x aria-label=\"Bus pass portal email\">");
     assert_eq!(page.fields[0].personal, Some(Personal::Email));
+}
+
+#[test]
+fn a_consent_checkbox_named_licence_leaves_other_evidence_intact() {
+    let terms = "<label>I agree to the licence terms<input type=checkbox name=licence></label>";
+    for html in [
+        terms,
+        "<label>Accept the licence terms<input id=LICENCE type=checkbox name=accept></label>",
+        "<input id=license name=license type=checkbox aria-label='Accept the license agreement'>",
+        "<input name='license' type='checkbox' aria-label='Accept the license agreement'>",
+    ] {
+        let page = read(html);
+        assert_eq!(page.fields[0].personal, None);
+        assert_eq!(page.identity_document, Answer::NoneFound);
+    }
+    for extra in [
+        "<input name=licence>",
+        "<input name=licenceno>",
+        "<input name='licence_number'>",
+        "<input type=checkbox name=licence aria-label='Driver licence'>",
+    ] {
+        assert_eq!(
+            read(&format!("{terms}{extra}")).identity_document,
+            Answer::Yes
+        );
+    }
+    let hidden = format!("{terms}<input type=hidden name=licence>");
+    assert_eq!(read(&hidden).identity_document, Answer::Unclear);
+}
+
+#[test]
+fn separate_labels_do_not_turn_a_licence_into_a_licence_agreement() {
+    for html in [
+        "<label>Licence | Terms apply<input name=ref></label>",
+        "<input name=ref aria-label='Licence | Terms apply'>",
+    ] {
+        assert_eq!(read(html).identity_document, Answer::NoneFound, "{html}");
+    }
+    for (a, b) in [("Licence", "Terms apply"), ("Terms apply", "Licence")] {
+        let page = read(&format!(
+            "<input id=x name=ref><label for=x>{a}</label><label for=x>{b}</label>"
+        ));
+        assert_eq!(page.identity_document, Answer::Yes);
+    }
+}
+
+#[test]
+fn respects_textarea_contents_in_templates_and_soft_hyphens_in_labels() {
+    let page = read(
+        "<template><textarea></template></textarea><input type=password></template>\
+                     <label>Pass&shy;port<input name=x></label>",
+    );
+    assert_eq!(page.fields.len(), 1);
+    assert_eq!(page.account, Answer::Unclear);
+    assert_eq!(page.identity_document, Answer::Yes);
+    let page = read("<input id='form:doc'><label for='form&colon;doc'>Pass&shyport</label>");
+    assert_eq!(page.identity_document, Answer::Yes);
+    let page = read("<input id='form&colon;doc'><label for='form:doc'>Passport</label>");
+    assert_eq!(page.identity_document, Answer::Yes);
+    let page = read("<input aria-label='Pass&shyport'>");
+    assert_eq!(page.fields[0].field.label, "Pass&shyport");
+    for attr in ["aria-label", "placeholder"] {
+        let page = read(&format!("<input {attr}='Pass&shy;port'>"));
+        assert_eq!(page.identity_document, Answer::Yes);
+    }
+}
+
+#[test]
+fn matches_all_labels_in_order_and_keeps_hidden_inputs_out() {
+    let page = read(
+        "<label for=doc&#49;>Passport</label>\
+         <input id=doc1 name=reference placeholder=Fallback>\
+         <label for=doc1>Primary</label>\
+         <input type='hidd&#101;n' name=passport>\
+         <textarea name=notes type=hidden></textarea>\
+         <select name=region type=hidden></select>",
+    );
+    assert_eq!(page.fields.len(), 3);
+    assert_eq!(page.fields[0].field.label, "Passport | Primary");
+    assert_eq!(page.fields[0].personal, Some(Personal::IdentityDocument));
+    assert_eq!(page.fields[1].field.name, "notes");
+    assert_eq!(page.fields[2].field.name, "region");
+    assert_eq!(page.identity_document, Answer::Yes);
+}
+
+#[test]
+fn fallback_markup_in_a_frame_is_not_a_confirmed_upload() {
+    let page = read("<iframe><input type=file></iframe><input name=email>");
+    assert_eq!(page.identity_document, Answer::Unclear);
+    assert_eq!(page.frames, 1);
+    assert_eq!(page.fields.len(), 1);
 }
 
 #[test]
