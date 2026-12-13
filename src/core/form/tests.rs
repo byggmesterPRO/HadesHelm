@@ -120,6 +120,131 @@ fn a_page_without_fields_asks_nothing() {
 }
 
 #[test]
+fn a_datalist_can_offer_a_fallback_menu() {
+    let page = read(
+        "<label>Region<input list=places><datalist id=places>\
+         <select name=region><option>North</option></select></datalist> of residence</label>",
+    );
+    assert_eq!(page.account, Answer::NoneFound);
+    assert_eq!(page.identity_document, Answer::NoneFound);
+    assert_eq!(page.fields[0].field.label, "Region of residence");
+    assert_eq!(page.fields[1].field.label, "");
+
+    let page = read(
+        "<datalist><label>Passport<select name=choice><option>North</option></select>\
+         </label></datalist><label>Email<input name=contact></label>",
+    );
+    assert_eq!(page.identity_document, Answer::Unclear);
+    assert_eq!(page.fields[1].field.label, "Email");
+
+    let page = read(
+        "<datalist><label>Region<select name=q><option>North</option></label>\
+         </datalist><label>Contact<input name=mail></label>",
+    );
+    assert_eq!(page.account, Answer::Unclear);
+    assert_eq!(page.identity_document, Answer::Unclear);
+    assert_eq!(page.fields[0].field.label, "");
+    assert_eq!(page.fields[1].field.label, "Contact");
+}
+
+#[test]
+fn checks_a_formatted_fallback_prompt_without_showing_it() {
+    use Answer::{NoneFound, Unclear};
+
+    let ordinary = read("<label>Pass<b>word</b><select name=q></select></label>");
+    assert_eq!(ordinary.account, Unclear);
+    assert_eq!(ordinary.identity_document, NoneFound);
+
+    for (prompt, account, document) in [
+        ("Tax <small>file</small> number", NoneFound, Unclear),
+        ("Tax <b>fi</b>le number", NoneFound, Unclear),
+        ("iden<wbr>tity document", NoneFound, Unclear),
+        ("Pass<b>word</b>", Unclear, NoneFound),
+        ("<!-- </label> -->Passport", NoneFound, Unclear),
+        (
+            "<!-- <label>ignored</label> -->Passport",
+            NoneFound,
+            Unclear,
+        ),
+        ("Tax <!-- </label> -->file number", NoneFound, Unclear),
+        (
+            r#"<span title="</label>">Passport</span>"#,
+            NoneFound,
+            Unclear,
+        ),
+        ("Pass<!-- </label> -->word", Unclear, NoneFound),
+        ("<!-- </label> -->Region", NoneFound, NoneFound),
+        ("<b>State</b> or territory", NoneFound, NoneFound),
+    ] {
+        let page = read(&format!(
+            "<datalist><LABEL>{prompt}<select name=q><option>North</option></select>\
+             </LABEL></datalist>"
+        ));
+        assert_eq!(
+            (page.account, page.identity_document),
+            (account, document),
+            "{prompt}"
+        );
+        assert_eq!(page.fields[0].field.label, "");
+    }
+}
+
+#[test]
+fn checks_skipped_prompts_without_listing_their_controls() {
+    use Answer::{NoneFound, Unclear};
+
+    for (prompt, account, document) in [
+        ("Pass<b>word</b>", Unclear, NoneFound),
+        ("Tax <b>fi</b>le number", NoneFound, Unclear),
+        ("Area or region", NoneFound, NoneFound),
+    ] {
+        let label = format!("<LABEL>{prompt}<select name=q></select></LABEL>");
+        for html in [
+            format!("<!-- {label} -->"),
+            format!("<div hidden>{label}</div>"),
+            format!("<template>{label}</template>"),
+        ] {
+            let page = read(&html);
+            assert!(page.fields.is_empty(), "{html}");
+            assert_eq!(
+                (page.account, page.identity_document),
+                (account, document),
+                "{html}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_label_and_its_options_are_separate_prompts() {
+    use Answer::{NoneFound, Unclear};
+
+    for (prompt, choices, account, document) in [
+        ("Pass", "word", NoneFound, NoneFound),
+        ("Identity", "document", NoneFound, NoneFound),
+        ("Tax", "file number", NoneFound, NoneFound),
+        ("Type", "Pass</option><option>word", NoneFound, NoneFound),
+        ("Type", "Pass<b>word</b>", Unclear, NoneFound),
+        ("Type", "Identity <b>document</b>", NoneFound, Unclear),
+    ] {
+        let label =
+            format!("<label>{prompt}<select name=q><option>{choices}</option></select></label>");
+        for html in [
+            label.clone(),
+            format!("<datalist>{label}</datalist>"),
+            format!("<div hidden>{label}</div>"),
+        ] {
+            let page = read(&html);
+            assert_eq!(
+                (page.account, page.identity_document),
+                (account, document),
+                "{html}"
+            );
+        }
+    }
+}
+
+#[test]
 fn names_details_by_type_autocomplete_and_words() {
     let page = read(
         "<input name=a autocomplete=tel-national><input name=passport_no>\

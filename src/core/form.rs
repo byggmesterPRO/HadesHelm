@@ -69,7 +69,7 @@ impl FormPage {
     }
 }
 
-fn asked_fields(page: &str) -> (Vec<Asked>, bool, Cow<'_, str>) {
+fn asked_fields(page: &str, on_label_source: impl FnMut(&str)) -> (Vec<Asked>, bool, Cow<'_, str>) {
     // A separate 'Terms apply' label must not turn 'Licence' into a consent prompt.
     let mut documents = HashSet::new();
     let mut controls = Vec::new();
@@ -82,6 +82,7 @@ fn asked_fields(page: &str) -> (Vec<Asked>, bool, Cow<'_, str>) {
             }
         },
         |tag| controls.push(tag),
+        on_label_source,
     );
     let mut raw = Cow::Borrowed(page);
     let fields: Vec<Asked> = fields
@@ -134,21 +135,36 @@ fn licence_terms(words: &[String]) -> bool {
 
 /// Read the fields of a saved form page.
 pub fn read(page: &str) -> FormPage {
-    let (fields, unsure, raw) = asked_fields(page);
     let (upload, unsure_upload) = html::has_file_input(page);
     // A frame's `srcdoc` holds a page of its own, which neither scan reads.
     let (frames, srcdoc) = html::frames(page);
     // The crude scan: signs in the tags and labels as written, hidden, commented or not.
     let (mut crude_upload, mut crude_password, mut crude_document) = (false, false, false);
-    for run in html::crude_runs(&raw) {
-        let squashed: String = run
+    let mut check = |text: &str| {
+        let squashed: String = text
             .to_lowercase()
             .chars()
             .filter(|&c| c.is_alphanumeric() || c == '=')
             .collect();
         crude_upload |= squashed.contains("type=file");
         crude_password |= squashed.contains("password");
-        crude_document |= names_document(&run);
+        crude_document |= names_document(text);
+    };
+    // Check words across formatting, including in labels suppressed by a fallback
+    // menu. A comment or quoted attribute can contain `</label>` before the real end.
+    let (fields, unsure, raw) = asked_fields(page, |source| {
+        html::check_prompts(source, &mut check);
+    });
+    for run in html::crude_runs(&raw) {
+        check(&run);
+        // The field reader skips hidden and commented labels. Their markup can
+        // still split a warning across tags.
+        if run
+            .get(..6)
+            .is_some_and(|s| s.eq_ignore_ascii_case("<label"))
+        {
+            html::check_prompts(&run, &mut check);
+        }
     }
     let answer = |found: bool, sign: bool| {
         if found {
