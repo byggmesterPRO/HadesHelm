@@ -100,6 +100,7 @@ pub(super) fn check_entry(entry: &Entry, file: &str, today: Date, report: &mut R
         errors.push("a telecommunications entry must list `tio` first in escalation".to_owned());
     }
     check_levers(entry, &mut errors);
+    check_unconfirmed_form_fields(entry, &mut errors);
     check_channels(entry, &mut errors);
     check_channel_levers(entry, &mut errors);
     check_obsolete(entry, &mut errors);
@@ -161,6 +162,35 @@ pub(super) fn check_levers(entry: &Entry, errors: &mut Vec<String>) {
     }
     if entry.opt_in_levers.iter().any(|l| entry.levers.contains(l)) {
         errors.push("a lever is listed in both levers and opt_in_levers".to_owned());
+    }
+}
+
+/// Each unconfirmed form field is an identity field, listed once, on an entry with a form
+/// for `registry check-form` to show.
+pub(super) fn check_unconfirmed_form_fields(entry: &Entry, errors: &mut Vec<String>) {
+    let fields = &entry.unconfirmed_form_fields;
+    let has_form = entry.manual_check.is_some()
+        || entry
+            .channels
+            .iter()
+            .any(|c| c.kind == ChannelKind::WebForm);
+    if !fields.is_empty() && !has_form {
+        errors.push(
+            "unconfirmed_form_fields needs a web-form channel or a manual_check page".to_owned(),
+        );
+    }
+    for (i, field) in fields.iter().enumerate() {
+        if fields[..i].contains(field) {
+            errors.push(format!(
+                "unconfirmed form field `{}` is listed twice",
+                named(field)
+            ));
+        } else if !entry.identity_fields.contains(field) {
+            errors.push(format!(
+                "unconfirmed form field `{}` is not in identity_fields",
+                named(field)
+            ));
+        }
     }
 }
 

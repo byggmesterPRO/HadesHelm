@@ -103,6 +103,40 @@ fn valid_entry_and_pack_pass() {
     assert_eq!((report.entries, report.packs), (1, 1));
 }
 
+/// `identity_document` and `unconfirmed_form_fields` are optional; `VALID` has neither and
+/// passes above. `VALID` has no form, so `with` adds a page to check.
+#[test]
+fn checks_identity_document_and_unconfirmed_form_fields() {
+    let formless = |extra: &str| {
+        check_one(|t| t.replace("exemption_risk", &format!("{extra}\nexemption_risk")))
+    };
+    let with = |extra: &str| {
+        check_one(|t| {
+            t.replace("exemption_risk", &format!("{extra}\nexemption_risk"))
+                + "\n[manual_check]\nurl = \"https://example.com.au/opt-out\"\n"
+        })
+    };
+    let report = with("identity_document = \"conditional\"\nunconfirmed_form_fields = [\"email\"]");
+    assert_eq!(report.findings, []);
+    assert_error(
+        &with("unconfirmed_form_fields = [\"phone\"]"),
+        "unconfirmed form field `phone` is not in identity_fields",
+    );
+    assert_error(
+        &with("unconfirmed_form_fields = [\"email\", \"full_name\", \"email\"]"),
+        "unconfirmed form field `email` is listed twice",
+    );
+    assert_error(
+        &formless("unconfirmed_form_fields = [\"email\"]"),
+        "unconfirmed_form_fields needs a web-form channel or a manual_check page",
+    );
+    assert_eq!(formless("unconfirmed_form_fields = []").findings, []);
+    assert_error(
+        &with("identity_document = \"sometimes\""),
+        "unknown variant `sometimes`",
+    );
+}
+
 #[test]
 fn rejects_missing_or_empty_sources() {
     let report = check_one(|t| t.replace("sources = [\"https://example.com.au/privacy\"]", ""));

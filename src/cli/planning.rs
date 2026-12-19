@@ -81,8 +81,17 @@ type FormLevers = (String, Vec<Lever>);
 type EntryForms<'a> = (&'a Entry, Vec<FormLevers>);
 
 pub(super) fn check_form(target: &str, page: Option<&Path>, json: bool) -> Result<(), String> {
-    let register = built_in_register()?;
-    let entries = form_target(&register, target)?;
+    show_form(&built_in_register()?, target, page, json)
+}
+
+/// `registry check-form` against `register`.
+pub(super) fn show_form(
+    register: &Register,
+    target: &str,
+    page: Option<&Path>,
+    json: bool,
+) -> Result<(), String> {
+    let entries = form_target(register, target)?;
     let page = page.map(read_page).transpose()?;
     if json {
         println!("{}", form_json(&entries, page.as_ref()));
@@ -95,20 +104,7 @@ pub(super) fn check_form(target: &str, page: Option<&Path>, json: bool) -> Resul
         println!("Form: {}", printable(target, false));
     }
     for (entry, forms) in &entries {
-        println!("{}: {}", entry.id, entry.name);
-        if forms.is_empty() {
-            println!("The register has no web form for this business.");
-        }
-        for (url, levers) in forms {
-            println!("Form: {url}");
-            if levers.is_empty() {
-                println!("  carries no request in the register");
-            }
-            for lever in levers {
-                let law = law::law(*lever);
-                println!("  {}: {} ({})", lever.name(), law.title, law.provision);
-            }
-        }
+        print!("{}", entry_text(entry, forms));
     }
     match &page {
         None => println!(
@@ -427,22 +423,80 @@ fn print_form_page(page: &form::FormPage) {
     );
 }
 
-fn form_json(entries: &[EntryForms<'_>], page: Option<&form::FormPage>) -> Value {
+/// An entry in `registry check-form`: its forms, then its warnings.
+pub(super) fn entry_text(entry: &Entry, forms: &[FormLevers]) -> String {
+    let mut text = format!("{}: {}\n", entry.id, entry.name);
+    if forms.is_empty() {
+        text += "The register has no web form for this business.\n";
+    }
+    for (url, levers) in forms {
+        text += &format!("Form: {url}\n");
+        if levers.is_empty() {
+            text += "  carries no request in the register\n";
+        }
+        for lever in levers {
+            let law = law::law(*lever);
+            text += &format!("  {}: {} ({})\n", lever.name(), law.title, law.provision);
+        }
+    }
+    for warning in entry_warnings(entry) {
+        text += &format!("warning: {warning}\n");
+    }
+    text
+}
+
+/// What the register says to watch for on `entry`'s forms. Built from the register entry
+/// alone, never from a profile or a saved page.
+pub(super) fn entry_warnings(entry: &Entry) -> Vec<String> {
+    let mut warnings = Vec::new();
+    match entry.identity_document {
+        Some(register::IdentityDocument::Conditional) => warnings.push(format!(
+            "the register says {} may ask for an identity document, such as when it cannot \
+             match you to its records. The form may not show this step.",
+            entry.id
+        )),
+        Some(register::IdentityDocument::Always) => warnings.push(format!(
+            "the register says {} always asks for an identity document before it acts on a \
+             request, even if the form shows no upload.",
+            entry.id
+        )),
+        Some(register::IdentityDocument::Never) | None => {}
+    }
+    if !entry.unconfirmed_form_fields.is_empty() {
+        warnings.push(format!(
+            "the register has not confirmed that {}'s live form still asks for: {}. \
+             Check what the form asks for and why before you fill it in.",
+            entry.id,
+            field_names(&entry.unconfirmed_form_fields)
+        ));
+    }
+    warnings
+}
+
+/// An entry in `registry check-form --json`: its forms, and its warnings when it has any.
+fn entry_json(entry: &Entry, forms: &[FormLevers]) -> Value {
+    let forms: Vec<Value> = forms
+        .iter()
+        .map(|(url, levers)| {
+            let levers: Vec<Value> = levers
+                .iter()
+                .map(|l| json!({ "lever": l, "title": law::law(*l).title, "provision": law::law(*l).provision }))
+                .collect();
+            json!({ "url": url, "levers": levers })
+        })
+        .collect();
+    let mut obj = json!({ "id": entry.id, "name": entry.name, "forms": forms });
+    let warnings = entry_warnings(entry);
+    if !warnings.is_empty() {
+        obj["warnings"] = json!(warnings);
+    }
+    obj
+}
+
+pub(super) fn form_json(entries: &[EntryForms<'_>], page: Option<&form::FormPage>) -> Value {
     let entries: Vec<Value> = entries
         .iter()
-        .map(|(entry, forms)| {
-            let forms: Vec<Value> = forms
-                .iter()
-                .map(|(url, levers)| {
-                    let levers: Vec<Value> = levers
-                        .iter()
-                        .map(|l| json!({ "lever": l, "title": law::law(*l).title, "provision": law::law(*l).provision }))
-                        .collect();
-                    json!({ "url": url, "levers": levers })
-                })
-                .collect();
-            json!({ "id": entry.id, "name": entry.name, "forms": forms })
-        })
+        .map(|(entry, forms)| entry_json(entry, forms))
         .collect();
     let page = page.map(|page| {
         let fields: Vec<Value> = group_fields(&page.fields)
@@ -506,7 +560,7 @@ pub(super) fn show_plan(selection: &Selection, exclude: &[String]) -> Result<(),
                         deadline_summary(row.deadline)
                     );
                 }
-                println!("    details used: {}", field_names(entry));
+                println!("    details used: {}", field_names(&entry.identity_fields));
             }
             Step::Overseas { entry } => print_overseas(entry),
             Step::Skip { entry, reason } => println!("skip    {}: {reason}", entry.id),
@@ -646,12 +700,8 @@ pub(super) fn access_warning(selection: &Selection) {
     }
 }
 
-pub(super) fn field_names(entry: &Entry) -> String {
-    let names: Vec<&str> = entry
-        .identity_fields
-        .iter()
-        .map(|&f| field_name(f))
-        .collect();
+pub(super) fn field_names(fields: &[IdentityField]) -> String {
+    let names: Vec<&str> = fields.iter().map(|&f| field_name(f)).collect();
     names.join(", ")
 }
 
